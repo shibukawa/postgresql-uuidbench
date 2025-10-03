@@ -47,6 +47,16 @@ go build -o benchmark main.go
   --records 5000 \
   --uuid-version v4pg \
   --record-size 500
+
+# Run benchmark with read performance test (v4/v7 only)
+./benchmark \
+  --database-url "postgres://benchuser:benchpass@localhost:5432/benchmark?sslmode=disable" \
+  --records 10000 \
+  --uuid-version v7 \
+  --enable-read-test \
+  --read-test-count 100 \
+  --read-test-range 10 \
+  --read-test-batch-size 5
 ```
 
 ### 3. Run Tests
@@ -95,6 +105,12 @@ docker-compose down -v
   - `v4`/`v7`: Pre-generated UUIDs in Go application
   - `v4pg`/`v7pg`: PostgreSQL-generated UUIDs using database functions
 - `--record-size`: Size of each record in bytes (default: 1000)
+
+### Read Performance Test Options (v4/v7 only)
+- `--enable-read-test`: Enable read performance test after insert
+- `--read-test-count`: Number of read operations to perform (default: 100)
+- `--read-test-range`: Percentage range (1-100) of records to search in (default: 10)
+- `--read-test-batch-size`: Number of UUIDs to search per read operation (default: 10)
 
 ## Example Benchmark Results
 

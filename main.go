@@ -21,11 +21,15 @@ import (
 
 // Config holds all configuration parameters for the benchmark
 type Config struct {
-	DatabaseURL string
-	RecordCount int
-	UUIDVersion string
-	BatchSize   int
-	RecordSize  int
+	DatabaseURL       string
+	RecordCount       int
+	UUIDVersion       string
+	BatchSize         int
+	RecordSize        int
+	EnableReadTest    bool
+	ReadTestCount     int
+	ReadTestRange     int
+	ReadTestBatchSize int
 }
 
 // NewConfig creates a new Config with default values
@@ -131,6 +135,12 @@ func parseFlags() (*Config, error) {
 	uuidVersion := flag.String("uuid-version", "v4", "UUID version to use (v4, v7, v4pg, v7pg)")
 	recordSize := flag.Int("record-size", config.RecordSize, "Size of each record in bytes")
 
+	// Read test parameters (only for v4/v7, not v4pg/v7pg)
+	enableReadTest := flag.Bool("enable-read-test", false, "Enable read performance test after insert (only for v4/v7)")
+	readTestCount := flag.Int("read-test-count", 100, "Number of read operations to perform")
+	readTestRange := flag.Int("read-test-range", 10, "Percentage range (1-100) of records to search in")
+	readTestBatchSize := flag.Int("read-test-batch-size", 10, "Number of UUIDs to search per read operation")
+
 	// Custom usage function
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n\n", os.Args[0])
@@ -146,6 +156,11 @@ func parseFlags() (*Config, error) {
 		fmt.Fprintf(os.Stderr, "    - v4/v7: Pre-generated UUIDs in Go\n")
 		fmt.Fprintf(os.Stderr, "    - v4pg/v7pg: PostgreSQL-generated UUIDs using gen_random_uuid()/uuid_generate_v7()\n")
 		fmt.Fprintf(os.Stderr, "  - record-size: Must be positive integer (1-1,000,000 bytes)\n")
+		fmt.Fprintf(os.Stderr, "\nRead Test Options (only for v4/v7):\n")
+		fmt.Fprintf(os.Stderr, "  - enable-read-test: Enable read performance test after insert\n")
+		fmt.Fprintf(os.Stderr, "  - read-test-count: Number of read operations (default: 100)\n")
+		fmt.Fprintf(os.Stderr, "  - read-test-range: Percentage range 1-100 to search in (default: 10)\n")
+		fmt.Fprintf(os.Stderr, "  - read-test-batch-size: UUIDs per read operation (default: 10)\n")
 	}
 
 	// Parse flags and handle parsing errors
@@ -192,6 +207,35 @@ func parseFlags() (*Config, error) {
 	config.RecordCount = *records
 	config.UUIDVersion = strings.ToLower(strings.TrimSpace(*uuidVersion))
 	config.RecordSize = *recordSize
+	config.EnableReadTest = *enableReadTest
+	config.ReadTestCount = *readTestCount
+	config.ReadTestRange = *readTestRange
+	config.ReadTestBatchSize = *readTestBatchSize
+
+	// Validate read test parameters
+	if config.EnableReadTest {
+		// Read test only supported for v4/v7 (not v4pg/v7pg)
+		if config.UUIDVersion == "v4pg" || config.UUIDVersion == "v7pg" {
+			return nil, fmt.Errorf("read test is only supported for v4/v7 versions, not PostgreSQL-generated UUIDs")
+		}
+
+		if config.ReadTestCount <= 0 {
+			return nil, fmt.Errorf("read-test-count must be positive, got %d", config.ReadTestCount)
+		}
+
+		if config.ReadTestRange < 1 || config.ReadTestRange > 100 {
+			return nil, fmt.Errorf("read-test-range must be between 1-100, got %d", config.ReadTestRange)
+		}
+
+		if config.ReadTestBatchSize <= 0 {
+			return nil, fmt.Errorf("read-test-batch-size must be positive, got %d", config.ReadTestBatchSize)
+		}
+
+		if config.ReadTestBatchSize > config.RecordCount {
+			return nil, fmt.Errorf("read-test-batch-size (%d) cannot be larger than total records (%d)",
+				config.ReadTestBatchSize, config.RecordCount)
+		}
+	}
 
 	return config, nil
 }
@@ -687,11 +731,120 @@ func isRetryableError(err error) bool {
 
 // BenchmarkResult holds the timing results of a benchmark run
 type BenchmarkResult struct {
-	StartTime     time.Time
-	EndTime       time.Time
-	Duration      time.Duration
-	RecordCount   int
-	RecordsPerSec float64
+	StartTime      time.Time
+	EndTime        time.Time
+	Duration       time.Duration
+	RecordCount    int
+	RecordsPerSec  float64
+	ReadTestResult *ReadTestResult
+}
+
+// ReadTestResult holds the results of read performance tests
+type ReadTestResult struct {
+	TotalReadOperations int
+	TotalRecordsRead    int
+	TotalDuration       time.Duration
+	AverageReadTime     time.Duration
+	ReadsPerSecond      float64
+	RecordsPerSecond    float64
+	SearchRange         int // Percentage of total records searched
+}
+
+// performReadTest performs read performance test using stored UUIDs
+func performReadTest(db *sql.DB, storedUUIDs []string, config *Config) (*ReadTestResult, error) {
+	if db == nil {
+		return nil, fmt.Errorf("database connection is nil")
+	}
+
+	if len(storedUUIDs) == 0 {
+		return nil, fmt.Errorf("no stored UUIDs available for read test")
+	}
+
+	fmt.Printf("\nStarting read performance test...\n")
+	fmt.Printf("Read operations: %d\n", config.ReadTestCount)
+	fmt.Printf("Search range: %d%% of records\n", config.ReadTestRange)
+	fmt.Printf("UUIDs per read: %d\n", config.ReadTestBatchSize)
+
+	// Calculate the range of UUIDs to search in (last X% of records)
+	totalUUIDs := len(storedUUIDs)
+	rangeSize := (totalUUIDs * config.ReadTestRange) / 100
+	if rangeSize < config.ReadTestBatchSize {
+		rangeSize = config.ReadTestBatchSize
+	}
+	startIndex := totalUUIDs - rangeSize
+
+	fmt.Printf("Searching in UUID range: %d-%d (last %d%% of %d records)\n",
+		startIndex, totalUUIDs-1, config.ReadTestRange, totalUUIDs)
+
+	totalRecordsRead := 0
+	startTime := time.Now()
+
+	// Perform read operations
+	for i := 0; i < config.ReadTestCount; i++ {
+		// Select random UUIDs from the specified range
+		var selectedUUIDs []string
+		for j := 0; j < config.ReadTestBatchSize; j++ {
+			randomIndex := startIndex + rand.Intn(rangeSize)
+			selectedUUIDs = append(selectedUUIDs, storedUUIDs[randomIndex])
+		}
+
+		// Build WHERE IN query
+		placeholders := make([]string, len(selectedUUIDs))
+		args := make([]interface{}, len(selectedUUIDs))
+		for j, uuid := range selectedUUIDs {
+			placeholders[j] = fmt.Sprintf("$%d", j+1)
+			args[j] = uuid
+		}
+
+		query := fmt.Sprintf("SELECT id FROM benchmark_records WHERE id IN (%s)",
+			strings.Join(placeholders, ", "))
+
+		// Execute query with timeout
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		rows, err := db.QueryContext(ctx, query, args...)
+		cancel()
+
+		if err != nil {
+			return nil, fmt.Errorf("read operation %d failed: %w", i+1, err)
+		}
+
+		// Count results
+		readCount := 0
+		for rows.Next() {
+			readCount++
+		}
+		rows.Close()
+
+		totalRecordsRead += readCount
+
+		// Progress reporting every 10 operations
+		if (i+1)%10 == 0 || i+1 == config.ReadTestCount {
+			elapsed := time.Since(startTime)
+			readsPerSec := float64(i+1) / elapsed.Seconds()
+			fmt.Printf("Read progress: %d/%d operations completed (%.1f reads/sec)\n",
+				i+1, config.ReadTestCount, readsPerSec)
+		}
+	}
+
+	totalDuration := time.Since(startTime)
+	averageReadTime := totalDuration / time.Duration(config.ReadTestCount)
+	readsPerSecond := float64(config.ReadTestCount) / totalDuration.Seconds()
+	recordsPerSecond := float64(totalRecordsRead) / totalDuration.Seconds()
+
+	result := &ReadTestResult{
+		TotalReadOperations: config.ReadTestCount,
+		TotalRecordsRead:    totalRecordsRead,
+		TotalDuration:       totalDuration,
+		AverageReadTime:     averageReadTime,
+		ReadsPerSecond:      readsPerSecond,
+		RecordsPerSecond:    recordsPerSecond,
+		SearchRange:         config.ReadTestRange,
+	}
+
+	fmt.Printf("Read test completed: %d operations, %d records read in %s\n",
+		config.ReadTestCount, totalRecordsRead, formatDuration(totalDuration))
+
+	return result, nil
 }
 
 // startBenchmarkTiming records the start time for benchmark timing
@@ -708,11 +861,12 @@ func endBenchmarkTiming(startTime time.Time, recordCount int) *BenchmarkResult {
 	recordsPerSec := float64(recordCount) / duration.Seconds()
 
 	return &BenchmarkResult{
-		StartTime:     startTime,
-		EndTime:       endTime,
-		Duration:      duration,
-		RecordCount:   recordCount,
-		RecordsPerSec: recordsPerSec,
+		StartTime:      startTime,
+		EndTime:        endTime,
+		Duration:       duration,
+		RecordCount:    recordCount,
+		RecordsPerSec:  recordsPerSec,
+		ReadTestResult: nil, // Will be set separately if read test is performed
 	}
 }
 
@@ -764,6 +918,20 @@ func displayBenchmarkResults(result *BenchmarkResult, config *Config) {
 	batchesPerSec := float64(batchesProcessed) / result.Duration.Seconds()
 	fmt.Printf("  Batches processed: %d\n", batchesProcessed)
 	fmt.Printf("  Batches per second: %.2f\n", batchesPerSec)
+
+	// Display read test results if available
+	if result.ReadTestResult != nil {
+		fmt.Printf("\nRead Performance Test Results:\n")
+		fmt.Printf("  Total read operations: %d\n", result.ReadTestResult.TotalReadOperations)
+		fmt.Printf("  Total records read: %d\n", result.ReadTestResult.TotalRecordsRead)
+		fmt.Printf("  Total read time: %s\n", formatDuration(result.ReadTestResult.TotalDuration))
+		fmt.Printf("  Average read time: %s\n", formatDuration(result.ReadTestResult.AverageReadTime))
+		fmt.Printf("  Read operations per second: %.2f\n", result.ReadTestResult.ReadsPerSecond)
+		fmt.Printf("  Records read per second: %.2f\n", result.ReadTestResult.RecordsPerSecond)
+		fmt.Printf("  Search range: %d%% of total records\n", result.ReadTestResult.SearchRange)
+		fmt.Printf("  Records per read operation: %.1f\n",
+			float64(result.ReadTestResult.TotalRecordsRead)/float64(result.ReadTestResult.TotalReadOperations))
+	}
 
 	fmt.Printf("\n%s\n", strings.Repeat("=", 60))
 }
@@ -848,6 +1016,20 @@ func runBenchmark(config *Config) (*BenchmarkResult, error) {
 	result := endBenchmarkTiming(startTime, config.RecordCount)
 
 	fmt.Println("\nBenchmark completed successfully!")
+
+	// Perform read test if enabled (only for v4/v7, excluded from insert timing)
+	if config.EnableReadTest && (config.UUIDVersion == "v4" || config.UUIDVersion == "v7") {
+		if len(uuids) > 0 {
+			readTestResult, err := performReadTest(db, uuids, config)
+			if err != nil {
+				log.Printf("Warning: Read test failed: %v", err)
+			} else {
+				result.ReadTestResult = readTestResult
+			}
+		} else {
+			log.Printf("Warning: No UUIDs available for read test")
+		}
+	}
 
 	// Perform post-benchmark cleanup (excluded from timing)
 	if err := performPostBenchmarkCleanup(db); err != nil {
